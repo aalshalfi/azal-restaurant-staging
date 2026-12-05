@@ -1,0 +1,526 @@
+/* AZAL kitchen orders screen (Claude, ORD-REAL step 3). Staff see PAID orders for their branch by pickup time and move
+   them on: Accept -> Ready -> Handed over. Handing over completes the points (member ledger, or a guest's pending claim)
+   inside staff_update_order. Reads go through the existing staff RLS (orders_read_owner_staff); writes only through
+   the guarded function. Inert while window.AZAL_SUPABASE is null. */
+(function (root) {
+  "use strict";
+
+  const NEXT = { placed: "accept", accepted: "ready", preparing: "ready", ready: "hand_over" };
+  const code = (order) => { const value = String(order && order.order_code != null ? order.order_code : ""); return /^\d{6}$/.test(value) ? value : ""; };
+  // Two active orders sharing a 6-character code are flagged so the counter checks the pickup time.
+  function createStaff({ config, fetch: fetchFn, getToken, branch }) {
+    const enabled = Boolean(config && config.url && config.anonKey && fetchFn);
+    const base = enabled ? String(config.url).replace(/\/+$/, "") : "";
+    branch = branch || "ottawa";
+    let allowedBranches = [];
+    async function call(path, { method = "GET", body } = {}) {
+      const token = getToken && (await getToken());
+      if (!token) throw Object.assign(new Error("signed_out"), { code: "signed_out" });
+      let res;
+      try { res = await fetchFn(base + path, { method, headers: { apikey: config.anonKey, Authorization: "Bearer " + token, "Content-Type": "application/json" }, body: body ? JSON.stringify(body) : undefined }); }
+      catch { throw Object.assign(new Error("network"), { code: "network" }); }
+      let data = null; try { data = await res.json(); } catch {}
+      if (!res.ok) { const m = String((data && data.message) || "error"); throw Object.assign(new Error(m), { code: res.status === 401 ? "signed_out" : /^[a-z_]+$/.test(m) ? m : "error", status: res.status }); }
+      return data;
+    }
+    async function fetchAllPages(query, limitCode) {
+      // Stay below PostgREST's usual max-rows boundary and never treat a capped page as complete.
+      const pageSize = 500, maxRows = 10000, all = [];
+      for (let offset = 0; offset <= maxRows; offset += pageSize) {
+        const limit = offset === maxRows ? 1 : Math.min(pageSize, maxRows - offset);
+        const page = (await call("/rest/v1/orders?" + query + "&limit=" + limit + "&offset=" + offset)) || [];
+        if (!Array.isArray(page)) throw Object.assign(new Error("invalid_page"), { code: "invalid_page" });
+        if (offset === maxRows && page.length) throw Object.assign(new Error(limitCode), { code: limitCode });
+        all.push(...page);
+        if (page.length < limit) break;
+      }
+      return all;
+    }
+    return {
+      enabled,
+      async branches() { const list = await call("/rest/v1/rpc/azal_staff_my_branches", { method: "POST", body: {} }); allowedBranches = Array.isArray(list) ? list : []; return allowedBranches.slice(); },
+      setBranch(next) { if (!allowedBranches.includes(next)) throw Object.assign(new Error("bad_branch"), { code: "bad_branch" }); branch = next; return branch; },
+      currentBranch() { return branch; },
+      async isStaff() { return (await call("/rest/v1/rpc/azal_staff_can_access", { method: "POST", body: { p_branch_slug: branch } })) === true; },
+      async todaySummary() {
+        return call("/rest/v1/rpc/azal_staff_today_summary", { method: "POST", body: { p_branch_slug: branch } });
+      },
+      async history() {
+        const fmt = new Intl.DateTimeFormat("en-US", { timeZone: "America/Toronto", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" });
+        const parts = (date) => Object.fromEntries(fmt.formatToParts(date).map(p => [p.type, p.value]));
+        const now = parts(new Date());
+        const today = now.year + "-" + now.month + "-" + now.day;
+        const nextDate = new Date(Date.UTC(Number(now.year), Number(now.month) - 1, Number(now.day) + 1)).toISOString().slice(0, 10);
+        const midnight = (day) => {
+          const naive = Date.parse(day + "T00:00:00Z");
+          const wallParts = parts(new Date(naive + 12 * 60 * 60 * 1000));
+          const wall = Date.UTC(Number(wallParts.year), Number(wallParts.month) - 1, Number(wallParts.day), Number(wallParts.hour), Number(wallParts.minute), Number(wallParts.second));
+          return new Date(naive - (wall - (naive + 12 * 60 * 60 * 1000))).toISOString();
+        };
+        const start = midnight(today), end = midnight(nextDate);
+        const baseQuery = "select=id,order_code,placed_at,fulfilment_status,order_items(quantity,item_name_en_snapshot,item_name_fr_snapshot)" +
+          "&branch_slug=eq." + encodeURIComponent(branch) + "&payment_status=in.(paid,refunded)" +
+          "&fulfilment_status=in.(handed_over,cancelled)&placed_at=gte." + encodeURIComponent(start) +
+          "&placed_at=lt." + encodeURIComponent(end) + "&order=placed_at.desc,id.desc";
+        // A bounded page walk prevents PostgREST's server max-rows from silently truncating History.
+        return fetchAllPages(baseQuery, "history_limit_reached");
+      },
+      async list() {
+        // T-02: contact_phone (0010) so the kitchen can call; one fallback for a server without 0010 (400, unknown column).
+        const q = (extra, itemExtra = "") => "select=id,order_code,user_id,pickup_slot,scheduled_for,customer_note,fulfilment_status,total_cents" + extra + ",order_items(quantity,item_name_en_snapshot,item_name_fr_snapshot" + itemExtra + ",order_item_options(quantity,option_name_en_snapshot,option_name_fr_snapshot))" +
+          "&branch_slug=eq." + encodeURIComponent(branch) + "&payment_status=eq.paid&fulfilment_status=not.in.(handed_over,cancelled)&order=pickup_slot.asc.nullslast,placed_at.asc,id.asc";
+        // 0027 adds ready_by; placed_at feeds the per-order timer. Each step back drops what an older server refuses.
+        // 0029 adds the part-unavailable proposal (and the money needed to show its refund); 0028 adds asap.
+        try { return await fetchAllPages(q(",contact_phone,placed_at,ready_by,asap,subtotal_cents,discount_cents,tax_rate_bps,removal_state,removal_deadline,removal_refund_cents", ",id,line_total_cents,removed_at,missing_at"), "queue_limit_reached"); }
+        catch (e) { if (e.status !== 400) throw e; }
+        try { return await fetchAllPages(q(",contact_phone,placed_at,ready_by,asap"), "queue_limit_reached"); }
+        catch (e) { if (e.status !== 400) throw e; }
+        try { return await fetchAllPages(q(",contact_phone,placed_at,ready_by"), "queue_limit_reached"); }
+        catch (e) { if (e.status !== 400) throw e; }
+        try { return await fetchAllPages(q(",contact_phone,placed_at"), "queue_limit_reached"); }
+        catch (e) { if (e.status !== 400) throw e; }
+        try { return await fetchAllPages(q(",contact_phone"), "queue_limit_reached"); }
+        catch (e) { if (e.status !== 400) throw e; return fetchAllPages(q("").replace("order_code,", ""), "queue_limit_reached"); }
+      },
+      // 0027: pause new orders for this branch (minutes 1..1440), or resume with 0.
+      async pause(minutes, reason) {
+        return call("/rest/v1/rpc/azal_branch_pause_orders", { method: "POST", body: { p_branch_slug: branch, p_minutes: minutes, p_reason: reason || null } });
+      },
+      // The branch's pause state; null on a server without 0027.
+      async pauseState() {
+        try { const r = await call("/rest/v1/branches?slug=eq." + encodeURIComponent(branch) + "&select=orders_paused_until,orders_paused_reason"); const x = Array.isArray(r) && r[0]; if (!(x && x.orders_paused_until && Date.parse(x.orders_paused_until) > Date.now())) return null; this.lastReason = x.orders_paused_reason || ""; return x.orders_paused_until; }
+        catch (e) { if (e.status === 400 || e.status === 404) return null; throw e; }
+      },
+      // 0029: the kitchen marks the items it cannot make; the customer decides. Settling ends the proposals whose
+      // 10 minutes have passed (a server without 0029 answers 404: nothing to settle).
+      async proposeRemoval(orderId, itemIds, minutes) {
+        return call("/rest/v1/rpc/azal_kitchen_propose_removal", { method: "POST", body: { p_order: orderId, p_item_ids: itemIds, p_prep_minutes: minutes } });
+      },
+      async settleRemovals() {
+        try { return await call("/rest/v1/rpc/azal_kitchen_settle_removals", { method: "POST", body: { p_branch_slug: branch } }); }
+        catch (e) { if (e.status === 404 || e.status === 400) return 0; throw e; }
+      },
+      // 0030 (owner, 2026-11-30 16:12): an order past the ready time the kitchen promised moves to Ready by itself.
+      async settleReady() {
+        try { return await call("/rest/v1/rpc/azal_kitchen_settle_ready", { method: "POST", body: { p_branch_slug: branch } }); }
+        catch (e) { if (e.status === 404 || e.status === 400) return 0; throw e; }
+      },
+      // 0027: the ready time promised on accept.
+      async setReadyBy(orderId, minutes) {
+        return call("/rest/v1/rpc/azal_kitchen_set_ready_by", { method: "POST", body: { p_order: orderId, p_minutes: minutes } });
+      },
+      async act(orderId, action, reason) {
+        if (action !== "reject" && !Object.values(NEXT).includes(action)) throw Object.assign(new Error("bad_transition"), { code: "bad_transition" });
+        const body = { p_order: orderId, p_action: action };
+        if (action === "reject") {
+          reason = typeof reason === "string" ? reason.trim() : "";
+          if (!reason) throw Object.assign(new Error("reason_required"), { code: "reason_required" });
+          if (Array.from(reason).length > 500) throw Object.assign(new Error("reason_too_long"), { code: "reason_too_long" });
+          body.p_reason = reason;
+        }
+        return call("/rest/v1/rpc/staff_update_order", { method: "POST", body });
+      }
+    };
+  }
+
+  const api = { createStaff, NEXT, code };
+  if (typeof module !== "undefined" && module.exports) { module.exports = api; return; }
+
+  /* ---------- browser wiring ---------- */
+  const box = document.getElementById("staffRoot");
+  if (!box) return;
+  const auth = root.AZALAuth;
+  const st = createStaff({ config: root.AZAL_SUPABASE || {}, fetch: root.fetch && root.fetch.bind(root), getToken: async () => { try { const s = auth && (await auth.session()); return s && s.access_token; } catch { return null; } } });
+
+  const S = {
+    en: { title:"Kitchen orders", inert:"The orders screen turns on when the site is connected to the AZAL system.", signIn:"Sign in with your staff email on the Majlis page first.", signInLink:"Go to sign-in", notStaff:"This account is not set up as staff for this branch.", empty:"No paid orders waiting. New ones appear here by themselves.", accept:"Accept", ready:"Ready", hand_over:"Hand over", reject:"Reject", reason:"Reason for rejection (shown to the customer)", confirmReject:"Confirm rejection", rejectNoRefund:"Rejecting does not refund the payment: it stays “Paid” until management handles the refund. Points used are returned.", rejectGuestNote:"Guest order: the customer cannot see this reason online. Call them.", cancelReject:"Keep order", e_reason_required:"Enter a reason for rejection.", e_reason_too_long:"The reason must be at most 500 characters.", asap:"As soon as possible", member:"Member", guest:"Guest", s_placed:"New", s_accepted:"Accepted", s_preparing:"Preparing", s_ready:"Ready for pickup", updated:"Updated {time}", updatedS:"updated {n} s ago", updatedM:"updated {n} min ago", noScheduled:"No scheduled orders. Orders for a later time appear here.", refresh:"Refresh", working:"One moment…", e_network:"Connection problem. The list will retry.", queueTooMany:"The active queue exceeds 10,000 orders. The list was not silently truncated; contact management.", e_error:"That did not work. Refresh and try again.", e_bad_transition:"That order already moved on. Refreshed.", e_order_closed:"That order is already closed. Refreshed.", e_not_staff:"This account is not staff for this branch.", signedAs:"Signed in as {email}", call:"Call", branch:"Branch", signOut:"Sign out", signingOut:"Signing out…", queue:"Queue", history:"History", scheduled:"Scheduled", stageAll:"All", stageNew:"New", stagePreparing:"Preparing", stageReady:"Ready", summary:"Today's summary", summaryUnavailable:"Today's summary is not available yet. It will appear after the reporting gate is completed.", copySummary:"Copy summary", copied:"Summary copied. Share it manually.", copyFailed:"Could not copy the summary. You can select and copy the text.", emptyHistory:"No completed or cancelled orders today.", historyOrders:"Today’s completed and cancelled orders", historyError:"Today’s order history could not be loaded. Refresh and try again.", historyTooMany:"Today has more than 10,000 terminal orders. The list was not silently truncated; contact management.", historyLoading:"Loading today’s order history…", s_handed_over:"Handed over", s_cancelled:"Cancelled", ordersCount:"Orders", netCollectedSales:"Net collected sales", collectedCount:"Collected", cancelledCount:"Cancelled", placedCount:"New", acceptedCount:"Accepted", preparingCount:"Preparing", readyCount:"Ready", taking:"Taking orders", pausedUntil:"Paused until {time}", pause:"Pause new orders", p15:"15 min", p30:"30 min", p60:"1 hour", pDay:"Rest of today", resume:"Resume", soundOn:"Sound on", soundOff:"Turn on sound", soundHint:"Turn on sound so a new order is never missed.", waiting:"{code} has waited {min} min. Accept it now.", age:"{min} min", readyBy:"Ready by {time}", late:"Late", prep:"Ready in", e_orders_paused:"Orders are paused.", e_not_allowed:"This account cannot do that.", e_invalid_minutes:"Choose a time.", e_already_accepted:"This order is accepted, so the kitchen can no longer reject it. Management can cancel it.", live:"Live", pauseBtn:"Pause", pauseNote:"Orders already placed carry on.", until:"until {time}", untilMidnight:"until midnight", minLeft:"{min} min left", rBusy:"Too busy", rStock:"Out of stock", rEquip:"Equipment", cancel:"Cancel", caughtUp:"All caught up", caughtUpNote:"New orders appear here with a chime.", stageCooking:"Cooking", partialLink:"Something is out of stock?", pickTitle:"Tap what you can’t make:", pickRefund:"Customer gets back", pickAll:"Nothing would be left: use Reject instead.", back:"Back", askCustomer:"Ask the customer", awaiting:"Waiting for customer · {min} min left", awaitingNote:"Nothing to cook yet. No answer in time cancels and refunds the order.", without:"Without:", back2:"back if they continue", awaitingGuest:"Guest: the email is not sent yet, so call them.", e_already_proposed:"The customer was already asked.", e_nothing_left:"Nothing would be left: use Reject instead.", e_invalid_items:"Mark at least one item.", e_awaiting_customer:"The customer has not answered yet.", e_discount_exceeds_remaining:"The points discount is larger than what is left: reject instead.", e_tip_exceeds_remaining:"The tip is larger than what is left: reject instead.", e_before_slot:"Too early: this is a scheduled order. Ready and Hand over open 30 minutes before its pickup time." },
+    fr: { title:"Commandes cuisine", inert:"L’écran des commandes s’active quand le site est relié au système AZAL.", signIn:"Connectez-vous d’abord avec votre courriel du personnel sur la page Majlis.", signInLink:"Aller à la connexion", notStaff:"Ce compte n’est pas configuré comme personnel de cette succursale.", empty:"Aucune commande payée en attente. Les nouvelles apparaissent ici d’elles-mêmes.", accept:"Accepter", ready:"Prête", hand_over:"Remettre", reject:"Refuser", reason:"Motif du refus (visible par le client)", confirmReject:"Confirmer le refus", rejectNoRefund:"Refuser ne rembourse pas le paiement : il reste « Payée » jusqu’à ce que la direction traite le remboursement. Les points utilisés sont rendus.", rejectGuestNote:"Commande invité : le client ne peut pas voir ce motif en ligne. Appelez-le.", cancelReject:"Garder la commande", e_reason_required:"Indiquez le motif du refus.", e_reason_too_long:"Le motif ne doit pas dépasser 500 caractères.", asap:"Dès que possible", member:"Membre", guest:"Invité", s_placed:"Nouvelle", s_accepted:"Acceptée", s_preparing:"En préparation", s_ready:"Prête à emporter", updated:"Mis à jour à {time}", updatedS:"mis à jour il y a {n} s", updatedM:"mis à jour il y a {n} min", noScheduled:"Aucune commande planifiée. Les commandes pour plus tard apparaissent ici.", refresh:"Actualiser", working:"Un instant…", e_network:"Problème de connexion. La liste va réessayer.", queueTooMany:"La file active dépasse 10 000 commandes. La liste n’a pas été tronquée silencieusement; contactez la direction.", e_error:"Ça n’a pas marché. Actualisez et réessayez.", e_bad_transition:"Cette commande a déjà avancé. Liste actualisée.", e_order_closed:"Cette commande est déjà fermée. Liste actualisée.", e_not_staff:"Ce compte ne fait pas partie du personnel de cette succursale.", signedAs:"Connecté : {email}", call:"Appeler", branch:"Succursale", signOut:"Se déconnecter", signingOut:"Déconnexion…", queue:"File", history:"Historique", scheduled:"Planifiées", stageAll:"Toutes", stageNew:"Nouvelles", stagePreparing:"En préparation", stageReady:"Prêtes", summary:"Résumé du jour", summaryUnavailable:"Le résumé du jour n’est pas encore disponible. Il apparaîtra après la validation des rapports.", copySummary:"Copier le résumé", copied:"Résumé copié. Partagez-le manuellement.", copyFailed:"Impossible de copier le résumé. Vous pouvez sélectionner et copier le texte.", emptyHistory:"Aucune commande terminée ou annulée aujourd’hui.", historyOrders:"Commandes terminées et annulées aujourd’hui", historyError:"Impossible de charger l’historique du jour. Actualisez et réessayez.", historyTooMany:"Plus de 10 000 commandes terminées aujourd’hui. La liste n’a pas été tronquée silencieusement; contactez la direction.", historyLoading:"Chargement de l’historique du jour…", s_handed_over:"Remise", s_cancelled:"Annulée", ordersCount:"Commandes", netCollectedSales:"Ventes nettes encaissées", collectedCount:"Récupérées", cancelledCount:"Annulées", placedCount:"Nouvelles", acceptedCount:"Acceptées", preparingCount:"En préparation", readyCount:"Prêtes", taking:"Commandes ouvertes", pausedUntil:"En pause jusqu’à {time}", pause:"Mettre en pause", p15:"15 min", p30:"30 min", p60:"1 heure", pDay:"Jusqu’à ce soir", resume:"Reprendre", soundOn:"Son activé", soundOff:"Activer le son", soundHint:"Activez le son pour ne jamais manquer une commande.", waiting:"{code} attend depuis {min} min. Acceptez-la maintenant.", age:"{min} min", readyBy:"Prête à {time}", late:"En retard", prep:"Prête dans", e_orders_paused:"Les commandes sont en pause.", e_not_allowed:"Ce compte ne peut pas faire cela.", e_invalid_minutes:"Choisissez une durée.", e_already_accepted:"Cette commande est acceptée : la cuisine ne peut plus la refuser. La direction peut l’annuler.", live:"En direct", pauseBtn:"Pause", pauseNote:"Les commandes déjà passées continuent.", until:"jusqu’à {time}", untilMidnight:"jusqu’à minuit", minLeft:"encore {min} min", rBusy:"Trop occupé", rStock:"Rupture", rEquip:"Équipement", cancel:"Annuler", caughtUp:"Tout est à jour", caughtUpNote:"Les nouvelles commandes arrivent ici avec un signal sonore.", stageCooking:"En cuisine", partialLink:"Un article manque ?", pickTitle:"Touchez ce que vous ne pouvez pas préparer :", pickRefund:"Remboursé au client", pickAll:"Il ne resterait rien : refusez plutôt la commande.", back:"Retour", askCustomer:"Demander au client", awaiting:"En attente du client · encore {min} min", awaitingNote:"Rien à préparer pour l’instant. Sans réponse à temps, la commande est annulée et remboursée.", without:"Sans :", back2:"remboursés s’il continue", awaitingGuest:"Invité : le courriel n’est pas encore envoyé, appelez-le.", e_already_proposed:"Le client a déjà été consulté.", e_nothing_left:"Il ne resterait rien : refusez plutôt la commande.", e_invalid_items:"Marquez au moins un article.", e_awaiting_customer:"Le client n’a pas encore répondu.", e_discount_exceeds_remaining:"La remise en points dépasse ce qui reste : refusez plutôt.", e_tip_exceeds_remaining:"Le pourboire dépasse ce qui reste : refusez plutôt.", e_before_slot:"Trop tôt : c’est une commande planifiée. « Prête » et « Remettre » s’ouvrent 30 minutes avant l’heure de retrait." },
+    ar: { title:"طلبات المطبخ", inert:"تعمل شاشة الطلبات حين يُربط الموقع بنظام أزال.", signIn:"سجّل الدخول أولاً ببريد الموظف من صفحة المجلس.", signInLink:"اذهب لتسجيل الدخول", notStaff:"هذا الحساب ليس حساب موظف في هذا الفرع.", empty:"لا طلبات مدفوعة تنتظر. تظهر الطلبات الجديدة هنا وحدها.", accept:"قبول", ready:"جاهز", hand_over:"تسليم", reject:"رفض", reason:"سبب الرفض (سيظهر للعميل)", confirmReject:"تأكيد الرفض", rejectNoRefund:"الرفض لا يُعيد المبلغ المدفوع: يبقى «مدفوع» إلى أن تتولى الإدارة الاسترداد. تُعاد النقاط المستخدمة.", rejectGuestNote:"طلب ضيف: لا يستطيع العميل رؤية هذا السبب على الموقع. اتصل به.", cancelReject:"إبقاء الطلب", e_reason_required:"اكتب سبب رفض الطلب.", e_reason_too_long:"يجب ألا يتجاوز السبب 500 حرف.", asap:"في أقرب وقت", member:"عضو", guest:"ضيف", s_placed:"جديد", s_accepted:"مقبول", s_preparing:"قيد التحضير", s_ready:"جاهز للاستلام", updated:"حُدّث {time}", updatedS:"حُدّث قبل {n} ث", updatedM:"حُدّث قبل {n} د", noScheduled:"لا طلبات مجدولة. تظهر هنا الطلبات لوقت لاحق.", refresh:"تحديث", working:"لحظة…", e_network:"مشكلة في الاتصال. ستُعاد المحاولة.", queueTooMany:"تجاوزت قائمة الطلبات النشطة 10,000 طلب. لم تُعرض قائمة مبتورة؛ تواصل مع الإدارة.", e_error:"لم تنجح العملية. حدّث الصفحة وحاول مرة أخرى.", e_bad_transition:"هذا الطلب تقدّم بالفعل. تم التحديث.", e_order_closed:"هذا الطلب مغلق بالفعل. تم التحديث.", e_not_staff:"هذا الحساب ليس موظفاً في هذا الفرع.", signedAs:"مسجّل باسم {email}", call:"اتصل على", branch:"الفرع", signOut:"تسجيل الخروج", signingOut:"جارٍ تسجيل الخروج…", queue:"قائمة الطلبات", history:"السجل", scheduled:"المجدولة", stageAll:"الكل", stageNew:"جديدة", stagePreparing:"قيد التحضير", stageReady:"جاهزة", summary:"ملخص اليوم", summaryUnavailable:"ملخص اليوم غير متاح بعد. سيظهر بعد اجتياز بوابة التقارير.", copySummary:"نسخ الملخص", copied:"تم نسخ الملخص. أرسله يدوياً.", copyFailed:"تعذّر نسخ الملخص. يمكنك تحديد النص ونسخه.", emptyHistory:"لا توجد طلبات مكتملة أو ملغاة اليوم.", historyOrders:"طلبات اليوم المكتملة والملغاة", historyError:"تعذّر تحميل سجل طلبات اليوم. حدّث الصفحة وحاول مجدداً.", historyTooMany:"تجاوزت طلبات اليوم المكتملة والملغاة 10,000 طلب. لم تُعرض قائمة مبتورة؛ تواصل مع الإدارة.", historyLoading:"جارٍ تحميل سجل طلبات اليوم…", s_handed_over:"تم التسليم", s_cancelled:"ملغي", ordersCount:"الطلبات", netCollectedSales:"صافي المبيعات المحصّلة", collectedCount:"المستلمة", cancelledCount:"الملغاة", placedCount:"جديدة", acceptedCount:"مقبولة", preparingCount:"قيد التحضير", readyCount:"جاهزة", taking:"نستقبل الطلبات", pausedUntil:"متوقفة حتى {time}", pause:"إيقاف الطلبات الجديدة", p15:"15 دقيقة", p30:"30 دقيقة", p60:"ساعة", pDay:"بقية اليوم", resume:"استئناف", soundOn:"الصوت يعمل", soundOff:"شغّل الصوت", soundHint:"شغّل الصوت حتى لا يفوتك أي طلب.", waiting:"الطلب {code} ينتظر منذ {min} دقيقة. اقبله الآن.", age:"{min} د", readyBy:"جاهز الساعة {time}", late:"متأخر", prep:"جاهز خلال", e_orders_paused:"الطلبات متوقفة.", e_not_allowed:"هذا الحساب لا يستطيع ذلك.", e_invalid_minutes:"اختر مدة.", e_already_accepted:"هذا الطلب مقبول، فلم يعد بوسع المطبخ رفضه. يمكن للإدارة إلغاؤه.", live:"مباشر", pauseBtn:"إيقاف", pauseNote:"الطلبات القائمة تستمر.", until:"حتى {time}", untilMidnight:"حتى منتصف الليل", minLeft:"بقي {min} د", rBusy:"ضغط كبير", rStock:"نفد صنف", rEquip:"عطل", cancel:"إلغاء", caughtUp:"لا طلبات الآن", caughtUpNote:"تظهر الطلبات الجديدة هنا مع تنبيه صوتي.", stageCooking:"تحضير", partialLink:"هل نفد شيء؟", pickTitle:"اضغط على ما لا تستطيع تحضيره:", pickRefund:"يُعاد للعميل", pickAll:"لن يبقى شيء: ارفض الطلب بدلاً من ذلك.", back:"رجوع", askCustomer:"اسأل العميل", awaiting:"بانتظار العميل · بقي {min} د", awaitingNote:"لا شيء للتحضير بعد. إن لم يرد في الوقت يُلغى الطلب ويُعاد المبلغ.", without:"بدون:", back2:"يُعاد له إن أكمل", awaitingGuest:"ضيف: البريد لا يُرسل بعد، اتصل به.", e_already_proposed:"سُئل العميل بالفعل.", e_nothing_left:"لن يبقى شيء: ارفض الطلب بدلاً من ذلك.", e_invalid_items:"حدد صنفاً واحداً على الأقل.", e_awaiting_customer:"لم يرد العميل بعد.", e_discount_exceeds_remaining:"خصم النقاط أكبر مما يبقى: ارفض الطلب.", e_tip_exceeds_remaining:"الإكرامية أكبر مما يبقى: ارفض الطلب.", e_before_slot:"مبكر جداً: هذا طلب مجدول. يُفتح «جاهز» و«تسليم» قبل موعد الاستلام بثلاثين دقيقة." }
+  };
+  const lang = () => { const l = document.documentElement.lang; return l === "fr" || l === "ar" ? l : "en"; };
+  const locOf = () => ({ en: "en-CA", fr: "fr-CA", ar: "ar-CA-u-nu-latn" })[lang()];
+  const L = (k, v) => { let s = S[lang()][k] || S.en[k] || k; for (const x in v || {}) s = s.replace("{" + x + "}", v[x]); return s; };
+  const esc = (v) => String(v == null ? "" : v).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  // 0023: what the kitchen must make — the size, the extras and what to leave off — under each dish.
+  // Rows describe ONE dish of the line, so "Extra Sahawiq ×2" on a line of 3 means two with each.
+  const optionsLine = (i) => {
+    const ops = Array.isArray(i.order_item_options) ? i.order_item_options : [];
+    if (!ops.length) return "";
+    return '<small class="staff-options">' + ops.map(o => esc(lang() === "fr" ? o.option_name_fr_snapshot || o.option_name_en_snapshot : o.option_name_en_snapshot) + (Number(o.quantity) > 1 ? " ×" + esc(o.quantity) : "")).join(" · ") + '</small>';
+  };
+  const tf = (d, o) => new Intl.DateTimeFormat(locOf(), Object.assign({ hour: "numeric", minute: "2-digit", timeZone: "America/Toronto" }, o)).format(d);
+  // Same bidi rule as script.js (F-WALK-3): in Arabic every price is a left-to-right isolate.
+  const money = (c) => { const s = new Intl.NumberFormat(locOf(), { style: "currency", currency: "CAD" }).format(c / 100); return lang() === "ar" ? "\u2066" + s.replace(/\u200f/g, "") + "\u2069" : s; };
+
+  let rows = [], state = "loading", flash = "", busyId = null, lastAt = null, timer = null, email = "", signingOut = false, gen = 0, branchOptions = [], rejectId = null, rejectReason = "";
+  // 0027 live service: the branch's pause, the ready time chosen per new order (default 20 min), the sound alert.
+  let pausedUntil = null, pausedReason = "", pauseOpen = false, pauseReasonKey = "", soundOn = false, audioCtx = null, lastBeep = 0;
+  const REASONS = ["rBusy", "rStock", "rEquip"];
+  let partialId = null; const partialPick = new Set();
+  const awaiting = (r) => r.removal_state === "pending" && r.fulfilment_status === "placed";
+  const prepFor = {}, seenAt = {}, PREP = [10, 15, 20, 30, 45], ESCALATE_MS = 3 * 60000;
+  const ageMs = (r) => { const t = r.placed_at ? Date.parse(r.placed_at) : (seenAt[r.id] || (seenAt[r.id] = Date.now())); return Math.max(0, Date.now() - t); };
+  const mins = (ms) => Math.floor(ms / 60000);
+  const minutesToTorontoMidnight = () => {
+    const p = Object.fromEntries(new Intl.DateTimeFormat("en-US", { timeZone: "America/Toronto", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).formatToParts(new Date()).map(x => [x.type, x.value]));
+    return Math.max(1, Math.min(1440, 1440 - (Number(p.hour) * 60 + Number(p.minute))));
+  };
+  // A short tone through Web Audio. Browsers allow sound only after a tap, so "Turn on sound" unlocks it.
+  let beeps = 0;
+  function beep(loud) {
+    beeps++;
+    if (!audioCtx) return;
+    try {
+      const at = audioCtx.currentTime;
+      for (let k = 0; k < (loud ? 3 : 1); k++) {
+        const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+        o.type = "square"; o.frequency.value = loud ? 1180 : 880;
+        g.gain.setValueAtTime(loud ? 0.5 : 0.18, at + k * 0.3); g.gain.exponentialRampToValueAtTime(0.001, at + k * 0.3 + 0.25);
+        o.connect(g); g.connect(audioCtx.destination); o.start(at + k * 0.3); o.stop(at + k * 0.3 + 0.26);
+      }
+    } catch {}
+  }
+  // Scheduled = the customer chose a later time and it has not come yet. Every order stores its promised time in
+  // scheduled_for, ASAP ones too, so the asap flag (0028) decides. Without it, an order due within 26 minutes of
+  // being placed is ASAP (ASAP promises placed + 20 min, rounded up to 5).
+  const isScheduled = (r) => {
+    if (!r.scheduled_for || Date.parse(r.scheduled_for) <= Date.now() || r.asap === true) return false;
+    if (r.asap === false || !r.placed_at) return true;
+    return Date.parse(r.scheduled_for) - Date.parse(r.placed_at) > 26 * 60000;
+  };
+  const waitingNew = () => rows.filter(r => r.fulfilment_status === "placed" && !isScheduled(r) && !awaiting(r));
+  // New and unaccepted: a chime every 15 s; once one has waited 3 minutes, a louder alarm every 5 s and a banner.
+  // Request #8 / concept: "Live · updated 4 s ago", counted each second between refreshes.
+  function updatedAgo() {
+    const sec = Math.max(0, Math.round((Date.now() - lastAt.getTime()) / 1000));
+    return sec < 60 ? L("updatedS", { n: sec }) : L("updatedM", { n: Math.floor(sec / 60) });
+  }
+  function agoTick() {
+    const el = document.getElementById("staffRefresh");
+    if (el && lastAt && state === "ready" && !pausedUntil) el.textContent = L("live") + " · " + updatedAgo();
+  }
+  // With sound on, ask the device to keep the screen awake (Screen Wake Lock), so a kitchen tablet does not sleep
+  // through a new order. Not every browser has it; without it nothing changes. The browser drops the lock when the
+  // tab is hidden, so it is asked for again on return (visibilitychange below).
+  let wakeLock = null;
+  async function keepAwake() {
+    if (!soundOn || wakeLock || document.hidden || !root.navigator || !root.navigator.wakeLock) return;
+    try { wakeLock = await root.navigator.wakeLock.request("screen"); wakeLock.addEventListener("release", () => { wakeLock = null; }); } catch { wakeLock = null; }
+  }
+  function releaseAwake() { const w = wakeLock; wakeLock = null; if (w) { try { w.release(); } catch {} } }
+  function alarmTick() {
+    if (!soundOn || state !== "ready") return;
+    const w = waitingNew(); if (!w.length) return;
+    const escalated = w.some(r => ageMs(r) >= ESCALATE_MS);
+    const now = Date.now();
+    if (now - lastBeep >= (escalated ? 5000 : 15000)) { lastBeep = now; beep(escalated); }
+  }
+  let today = null, historyRows = [], historyError = "", historyLoading = false, historyPromise = null, historyBranch = null, activeView = "queue", stageFilter = null;
+  // T-28: identity + Sign out live behind the header profile control. It is repainted only when its own inputs change,
+  // so the 20 s queue refresh never closes an open disclosure.
+  const profileHost = document.getElementById("staffHeaderProfile");
+  let profileKey = "";
+  function paintProfile() {
+    if (!profileHost) return;
+    const show = Boolean(email) && (state === "ready" || state === "not_staff");
+    const key = show ? [email, lang(), signingOut].join("|") : "";
+    if (key === profileKey) return;
+    profileKey = key;
+    if (!show) { profileHost.innerHTML = ""; return; }
+    profileHost.innerHTML = '<details class="staff-profile"><summary aria-label="' + esc(L("signedAs", { email })) + '"><svg class="hq-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><circle cx="12" cy="8" r="4"/><path d="M4 21c1.5-4.2 4.4-6 8-6s6.5 1.8 8 6"/></svg></summary><div class="staff-profile-panel"><p class="staff-profile-email">' + esc(L("signedAs", { email })) + '</p><button type="button" class="button staff-signout" id="staffSignOut"' + (signingOut ? " disabled" : "") + '>' + esc(L(signingOut ? "signingOut" : "signOut")) + '</button></div></details>';
+  }
+  async function signOut() {
+    if (signingOut) return;
+    signingOut = true; gen++; clearInterval(timer); timer = null; rows = []; branchOptions = []; rejectId = null; rejectReason = ""; paint(); // the queue disappears at once; in-flight loads are void
+    try { if (auth) await auth.signOut(); } catch {}
+    state = "signed_out"; paint();
+    try { root.location.replace("member.html"); } catch {}
+  }
+  if (profileHost) {
+    profileHost.addEventListener("click", (e) => { if (e.target.closest && e.target.closest("#staffSignOut")) signOut(); });
+    document.addEventListener("click", (e) => { const d = profileHost.querySelector("details[open]"); if (d && !d.contains(e.target)) d.open = false; });
+    document.addEventListener("keydown", (e) => { const d = profileHost.querySelector("details[open]"); if (e.key === "Escape" && d) { d.open = false; d.querySelector("summary").focus(); } });
+  }
+
+  function paint() {
+    document.title = L("title") + " · AZAL";
+    paintProfile();
+    const h = '<h1 class="staff-title">' + esc(L("title")) + '</h1>';
+    if (state === "inert") { box.innerHTML = h + '<p class="staff-note">' + esc(L("inert")) + '</p>'; return; }
+    if (state === "signed_out") { box.innerHTML = h + '<p class="staff-note">' + esc(L("signIn")) + '</p><p><a class="button button-gold" href="member.html">' + esc(L("signInLink")) + '</a></p>'; return; }
+    if (state === "not_staff") { box.innerHTML = h + '<p class="staff-note">' + esc(L("notStaff")) + '</p>'; return; }
+    const branchPicker = branchOptions.length > 1 ? '<label class="staff-branch-picker"><span>' + esc(L("branch")) + '</span><select id="staffBranch">' + branchOptions.map(b => '<option value="' + esc(b) + '"' + (b === st.currentBranch() ? " selected" : "") + '>' + esc(b) + '</option>').join("") + '</select></label>' : "";
+    const tm = pausedUntil ? tf(new Date(pausedUntil)) : "";
+    // One status line, one button (owner-approved concept, docs/design-concepts/2026-11-30-kitchen-*.png).
+    const leftMin = pausedUntil ? Math.max(1, Math.ceil((Date.parse(pausedUntil) - Date.now()) / 60000)) : 0;
+    const sub = pausedUntil ? [pausedReason, L("minLeft", { min: leftMin })].filter(Boolean).join(" · ")
+      : L("live") + (lastAt ? " · " + updatedAgo() : "");
+    const bell = '<svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path fill="currentColor" d="M12 22a2.5 2.5 0 0 0 2.45-2h-4.9A2.5 2.5 0 0 0 12 22Zm7-6V11a7 7 0 0 0-5.5-6.84V3a1.5 1.5 0 0 0-3 0v1.16A7 7 0 0 0 5 11v5l-2 2v1h18v-1Z"/></svg>';
+    const service = '<div class="staff-service' + (pausedUntil ? " is-paused" : "") + '"><span class="staff-dot" aria-hidden="true"></span>' +
+      '<span class="staff-service-text"><strong class="staff-service-state">' + esc(pausedUntil ? L("pausedUntil", { time: tm }) : L("taking")) + '</strong>' +
+      '<button type="button" class="staff-service-sub" id="staffRefresh" title="' + esc(L("refresh")) + '">' + esc(sub) + '</button></span>' +
+      '<button type="button" class="staff-sound" id="staffSound" aria-pressed="' + soundOn + '" aria-label="' + esc(L(soundOn ? "soundOn" : "soundOff")) + '" title="' + esc(L(soundOn ? "soundOn" : "soundOff")) + '">' + bell + '</button>' +
+      (pausedUntil ? '<button type="button" class="staff-pill staff-pause" data-pause="0">' + esc(L("resume")) + '</button>'
+        : '<button type="button" class="staff-pill" id="staffPauseOpen" aria-expanded="' + pauseOpen + '" aria-controls="staffPauseSheet">' + esc(L("pauseBtn")) + '</button>') + '</div>';
+    const endAt = (m) => tf(new Date(Date.now() + m * 60000));
+    const sheet = pauseOpen && !pausedUntil ? '<div class="staff-sheet-scrim" id="staffPauseScrim"></div><div class="staff-sheet" id="staffPauseSheet" role="dialog" aria-modal="true" aria-label="' + esc(L("pause")) + '"><span class="staff-sheet-grab" aria-hidden="true"></span>' +
+      '<h2>' + esc(L("pause")) + '</h2><p>' + esc(L("pauseNote")) + '</p><div class="staff-sheet-grid">' +
+      [["15","p15",15],["30","p30",30],["60","p60",60],["day","pDay",0]].map(([v, k, m]) => '<button type="button" class="staff-pause" data-pause="' + v + '">' + esc(L(k)) + '<small>' + esc(m ? L("until", { time: endAt(m) }) : L("untilMidnight")) + '</small></button>').join("") + '</div>' +
+      '<div class="staff-sheet-reasons" role="group">' + REASONS.map(k => '<button type="button" class="staff-reason" data-reason="' + k + '" aria-pressed="' + (pauseReasonKey === k) + '">' + esc(L(k)) + '</button>').join("") + '</div>' +
+      '<button type="button" class="staff-sheet-cancel" id="staffPauseCancel">' + esc(L("cancel")) + '</button></div>' : "";
+    const late = waitingNew().filter(r => ageMs(r) >= ESCALATE_MS);
+    const alarm = (late.length ? '<p class="staff-alarm" role="alert">' + late.map(r => esc(L("waiting", { code: code(r) || "—", min: mins(ageMs(r)) }))).join("<br>") + '</p>' : "") +
+      (!soundOn && waitingNew().length ? '<p class="staff-sound-hint">' + esc(L("soundHint")) + '</p>' : "");
+    const head = '<div class="staff-topline">' + h + service + '</div>' + sheet + branchPicker + alarm + '<p class="staff-flash" role="status">' + esc(flash) + '</p>';
+    const scheduledRows = rows.filter(isScheduled);
+    const queueRows = rows.filter(r => !scheduledRows.includes(r));
+    if (!["queue","history","scheduled"].includes(activeView)) activeView = "queue";
+    const nav = '<nav class="staff-shell-nav" aria-label="' + esc(L("title")) + '">' +
+      '<a href="#queue" data-staff-view="queue"' + (activeView === "queue" ? ' aria-current="page"' : "") + '>' + esc(L("queue")) + '</a>' +
+      '<a href="#scheduled" data-staff-view="scheduled"' + (scheduledRows.length ? "" : ' class="is-empty"') + (activeView === "scheduled" ? ' aria-current="page"' : "") + '>' + esc(L("scheduled")) + '<span class="staff-nav-count">' + scheduledRows.length + '</span></a>' +
+      '<a href="#history" data-staff-view="history"' + (activeView === "history" ? ' aria-current="page"' : "") + '>' + esc(L("history")) + '</a></nav>';
+    // Minutes waiting for a new order; the promised ready time once accepted, marked late when it has passed.
+    const timerChip = (r) => {
+      if (r.fulfilment_status === "placed") { const m = mins(ageMs(r)); return '<span class="staff-age' + (ageMs(r) >= ESCALATE_MS ? " is-late" : "") + '">' + esc(L("age", { min: m })) + '</span>'; }
+      if (r.ready_by && ["accepted","preparing"].includes(r.fulfilment_status)) { const isLate = Date.parse(r.ready_by) < Date.now(); return '<span class="staff-age' + (isLate ? " is-late" : "") + '">' + esc(isLate ? L("late") + " · " + tf(new Date(r.ready_by)) : L("readyBy", { time: tf(new Date(r.ready_by)) })) + '</span>'; }
+      return "";
+    };
+    const ticket = (r) => {
+      const action = NEXT[r.fulfilment_status];
+      const nm = (i) => lang() === "fr" ? i.item_name_fr_snapshot || i.item_name_en_snapshot : i.item_name_en_snapshot;
+      const items = (r.order_items || []).map(i => '<li' + (i.removed_at ? ' class="is-removed"' : "") + '><strong>' + esc(i.quantity) + '×</strong> ' + esc(nm(i)) + optionsLine(i) + '</li>').join("");
+      if (awaiting(r)) { // concept frame 2: a quiet amber card, nothing to press until the customer answers
+        const left = Math.max(0, Math.ceil((Date.parse(r.removal_deadline) - Date.now()) / 60000));
+        const gone = (r.order_items || []).filter(i => i.missing_at).map(i => esc(i.quantity) + '× ' + esc(nm(i))).join(", ");
+        return '<article class="staff-order is-placed is-awaiting"><header><span class="staff-code">' + esc(code(r)) + '</span><span class="staff-who">' + esc(r.user_id ? L("member") : L("guest")) + '</span>' +
+          '<span class="staff-age is-awaiting">' + esc(L("awaiting", { min: left })) + '</span></header>' +
+          '<p class="staff-awaiting-line">' + (gone ? esc(L("without")) + ' <b>' + gone + '</b> · ' : "") + '<span dir="ltr">' + esc(money(r.removal_refund_cents)) + '</span> ' + esc(L("back2")) + '</p>' +
+          '<p class="staff-awaiting-note">' + esc(L("awaitingNote")) + '</p>' +
+          (!r.user_id ? '<p class="staff-awaiting-note staff-awaiting-guest">' + esc(L("awaitingGuest")) + (r.contact_phone ? ' <a class="staff-phone" dir="ltr" href="tel:' + esc(r.contact_phone) + '">' + esc(r.contact_phone) + '</a>' : "") + '</p>' : "") + '</article>';
+      }
+      if (partialId === r.id && r.fulfilment_status === "placed") {
+        const its = r.order_items || [];
+        const gone = its.filter(i => partialPick.has(i.id)).reduce((a, i) => a + (Number(i.line_total_cents) || 0), 0);
+        // Same arithmetic as 0029: refund = total − (new subtotal − discount + tax on it + the unchanged tip).
+        const disc = Number(r.discount_cents) || 0, bps = Number(r.tax_rate_bps) || 0, sub0 = Number(r.subtotal_cents) || 0;
+        const tax = (base) => Math.floor((base * bps + 5000) / 10000);
+        const tip = (Number(r.total_cents) || 0) - (sub0 - disc) - tax(sub0 - disc), sub = sub0 - gone;
+        const refund = partialPick.size ? (Number(r.total_cents) || 0) - (sub - disc + tax(sub - disc) + tip) : 0;
+        const all = partialPick.size === its.length;
+        return '<article class="staff-order is-placed"><header><span class="staff-code">' + esc(code(r)) + '</span><span class="staff-who">' + esc(r.user_id ? L("member") : L("guest")) + '</span>' + timerChip(r) + '</header>' +
+          '<p class="staff-prep">' + esc(L("pickTitle")) + '</p><ul class="staff-pick">' + its.map(i => '<li><button type="button" class="staff-pick-item" data-item="' + esc(i.id) + '" aria-pressed="' + partialPick.has(i.id) + '"><span class="box" aria-hidden="true">' + (partialPick.has(i.id) ? "✕" : "") + '</span><span class="nm">' + esc(i.quantity) + '× ' + esc(nm(i)) + '</span>' + (partialPick.has(i.id) ? '<span class="amt" dir="ltr">−' + esc(money(i.line_total_cents)) + '</span>' : "") + '</button></li>').join("") + '</ul>' +
+          (all ? '<p class="staff-reject-note">' + esc(L("pickAll")) + '</p>' : '<div class="staff-pick-sum"><span>' + esc(L("pickRefund")) + '</span><b dir="ltr">' + esc(money(Math.max(0, refund))) + '</b></div>') +
+          '<footer><button type="button" class="button staff-reject staff-partial-back">' + esc(L("back")) + '</button><button type="button" class="button button-gold staff-act is-next staff-partial-send" data-id="' + esc(r.id) + '"' + (!partialPick.size || all || busyId ? " disabled" : "") + '>' + esc(busyId === r.id ? L("working") : L("askCustomer")) + '</button></footer></article>';
+      }
+      const late = (r.fulfilment_status === "placed" && ageMs(r) >= ESCALATE_MS) || (r.ready_by && ["accepted","preparing"].includes(r.fulfilment_status) && Date.parse(r.ready_by) < Date.now());
+      return '<article class="staff-order is-' + esc(r.fulfilment_status) + (late ? " is-overdue" : "") + '"><header><span class="staff-code">' + esc(code(r)) + '</span><span class="staff-who">' + esc(r.user_id ? L("member") : L("guest")) + '</span>' +
+        (r.contact_phone ? '<a class="staff-phone" dir="ltr" href="tel:' + esc(r.contact_phone) + '" aria-label="' + esc(L("call")) + ' ' + esc(r.contact_phone) + '">' + esc(r.contact_phone) + '</a>' : "") +
+        '<span class="staff-status">' + esc(L("s_" + r.fulfilment_status)) + '</span>' + timerChip(r) + '</header><ul class="staff-items">' + items + '</ul>' +
+        (r.customer_note ? '<p class="staff-note-guest">“' + esc(r.customer_note) + '”</p>' : "") +
+        (r.fulfilment_status === "placed" ? '<label class="staff-prep">' + esc(L("prep")) + ' <select class="staff-prep-select" data-id="' + esc(r.id) + '">' + PREP.map(m => '<option value="' + m + '"' + ((prepFor[r.id] || 20) === m ? " selected" : "") + '>' + esc(L("age", { min: m })) + '</option>').join("") + '</select></label>' : "") +
+        '<footer style="flex-wrap:wrap"><span>' + esc(money(r.total_cents)) + '</span>' +
+        (action ? (r.fulfilment_status === "placed" ? '<button type="button" class="button staff-reject" data-id="' + esc(r.id) + '"' + (busyId || rejectId ? " disabled" : "") + '>' + esc(L("reject")) + '</button>' : "") + '<button type="button" class="button button-gold staff-act' + (r.fulfilment_status === "placed" ? "" : " is-next") + '" data-id="' + esc(r.id) + '" data-action="' + action + '"' + (busyId || rejectId ? " disabled" : "") + '>' + esc(busyId === r.id ? L("working") : L(action)) + '</button>' : "") + '</footer>' +
+        (r.fulfilment_status === "placed" && r.removal_state === null && (r.order_items || []).length > 1 && (r.order_items || []).every(i => i.id) && rejectId !== r.id ? '<button type="button" class="staff-partial-link" data-id="' + esc(r.id) + '">' + esc(L("partialLink")) + '</button>' : "") +
+        (rejectId === r.id && r.fulfilment_status === "placed" ? '<form class="staff-reject-form" data-id="' + esc(r.id) + '"><label>' + esc(L("reason")) + '<textarea name="reason" required maxlength="500" style="display:block;max-width:100%">' + esc(rejectReason) + '</textarea></label><p class="staff-reject-note">' + esc(L("rejectNoRefund")) + '</p>' + (!r.user_id ? '<p class="staff-reject-note staff-reject-guest">' + esc(L("rejectGuestNote")) + '</p>' : "") + '<button type="submit" class="button button-gold"' + (busyId ? " disabled" : "") + '>' + esc(L("confirmReject")) + '</button><button type="button" class="button staff-reject-cancel"' + (busyId ? " disabled" : "") + '>' + esc(L("cancelReject")) + '</button></form>' : "") + '</article>';
+    };
+    const renderOrders = (list) => {
+      if (!list.length) return '<p class="staff-note">' + esc(L("empty")) + '</p>';
+      const groups = new Map();
+      for (const r of list) { const k = r.pickup_slot || r.scheduled_for || ""; if (!groups.has(k)) groups.set(k, []); groups.get(k).push(r); }
+      let html = "";
+      for (const [slot, group] of groups) html += '<section class="staff-slot"><h2>' + (slot ? esc(tf(new Date(slot))) : esc(L("asap"))) + '</h2>' + group.map(ticket).join("") + '</section>';
+      return html;
+    };
+    // Three columns on a wide screen; on a phone one column at a time, chosen by a three-part switch.
+    const COLS = [["new","stageNew",r => r.fulfilment_status === "placed"],["cooking","stageCooking",r => ["accepted","preparing"].includes(r.fulfilment_status)],["ready","stageReady",r => r.fulfilment_status === "ready"]];
+    const colRows = Object.fromEntries(COLS.map(([k,, f]) => [k, queueRows.filter(f)]));
+    const current = stageFilter || (COLS.find(([k]) => colRows[k].length) || COLS[0])[0];
+    const seg = '<div class="staff-seg" role="group" aria-label="' + esc(L("queue")) + '">' + COLS.map(([k, label]) =>
+      '<button type="button" class="staff-stage-chip" data-stage="' + k + '" aria-pressed="' + (current === k) + '">' + esc(L(label)) + (colRows[k].length ? '<span>' + colRows[k].length + '</span>' : "") + '</button>').join("") + '</div>';
+    const board = '<div class="staff-board">' + COLS.map(([k, label]) => '<section class="staff-col' + (current === k ? " is-current" : "") + '" data-col="' + k + '"><h2>' + esc(L(label)) + '<span>' + colRows[k].length + '</span></h2>' +
+      colRows[k].map(ticket).join("") + '</section>').join("") + '</div>';
+    const empty = '<div class="staff-empty"><svg viewBox="0 0 48 48" width="44" height="44" aria-hidden="true"><circle cx="24" cy="24" r="15" fill="none" stroke="currentColor" stroke-width="2.5"/><path d="M6 10v10a3 3 0 0 0 3 3v15M9 10v8M12 10v10a3 3 0 0 1-3 3M42 10c-3 2-4 6-4 11h4v17" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"/></svg><strong>' + esc(L("caughtUp")) + '</strong><span>' + esc(L("caughtUpNote")) + '</span></div>';
+    const queue = '<section class="staff-shell-screen" id="staffScreen-queue"' + (activeView === "queue" ? "" : " hidden") + '>' + (queueRows.length ? seg + board : empty) + '</section>';
+    const scheduled = '<section class="staff-shell-screen" id="staffScreen-scheduled"' + (activeView === "scheduled" ? "" : " hidden") + '>' + (scheduledRows.length ? renderOrders(scheduledRows) : '<p class="staff-note">' + esc(L("noScheduled")) + '</p>') + '</section>';
+    const summary = today;
+    const summaryText = summary ? ["AZAL · " + (summary.local_date || ""), L("netCollectedSales") + ": " + money(summary.net_collected_cents), L("ordersCount") + ": " + summary.order_count, L("placedCount") + ": " + summary.placed_count, L("acceptedCount") + ": " + summary.accepted_count, L("preparingCount") + ": " + summary.preparing_count, L("readyCount") + ": " + summary.ready_count, L("collectedCount") + ": " + summary.collected_count, L("cancelledCount") + ": " + summary.cancelled_count].join("\n") : "";
+    const historyCards = historyRows.map(r => {
+      const items = (r.order_items || []).map(i => '<li><strong>' + esc(i.quantity) + '×</strong> ' + esc(lang() === "fr" ? i.item_name_fr_snapshot || i.item_name_en_snapshot : i.item_name_en_snapshot) + optionsLine(i) + '</li>').join("");
+      return '<article class="staff-history-order"><header><span class="staff-code">' + esc(code(r)) + '</span><span class="staff-status">' + esc(L("s_" + r.fulfilment_status)) + '</span><time>' + esc(tf(new Date(r.placed_at))) + '</time></header><ul class="staff-items">' + items + '</ul></article>';
+    }).join("");
+    const historyScreen = '<section class="staff-shell-screen staff-history-screen" id="staffScreen-history"' + (activeView === "history" ? "" : " hidden") + '><section class="staff-summary-panel"><h2>' + esc(L("summary")) + '</h2>' +
+      (summary ? '<dl class="staff-summary-grid"><div><dt>' + esc(L("netCollectedSales")) + '</dt><dd>' + esc(money(summary.net_collected_cents)) + '</dd></div>' +
+        '<div><dt>' + esc(L("ordersCount")) + '</dt><dd>' + esc(summary.order_count) + '</dd></div>' +
+        '<div><dt>' + esc(L("placedCount")) + '</dt><dd>' + esc(summary.placed_count) + '</dd></div>' +
+        '<div><dt>' + esc(L("acceptedCount")) + '</dt><dd>' + esc(summary.accepted_count) + '</dd></div>' +
+        '<div><dt>' + esc(L("preparingCount")) + '</dt><dd>' + esc(summary.preparing_count) + '</dd></div>' +
+        '<div><dt>' + esc(L("readyCount")) + '</dt><dd>' + esc(summary.ready_count) + '</dd></div>' +
+        '<div><dt>' + esc(L("collectedCount")) + '</dt><dd>' + esc(summary.collected_count) + '</dd></div>' +
+        '<div><dt>' + esc(L("cancelledCount")) + '</dt><dd>' + esc(summary.cancelled_count) + '</dd></div></dl>' +
+        '<button type="button" class="button button-gold" id="staffCopySummary">' + esc(L("copySummary")) + '</button><textarea class="staff-summary-copy" id="staffSummaryText" readonly aria-label="' + esc(L("summary")) + '">' + esc(summaryText) + '</textarea>' :
+        '<p class="staff-note">' + esc(L("summaryUnavailable")) + '</p>') + '</section>' +
+      '<section class="staff-history-list"><h2>' + esc(L("historyOrders")) + '</h2>' +
+        (historyLoading ? '<p class="staff-note">' + esc(L("historyLoading")) + '</p>' : historyError ? '<p class="staff-note">' + esc(L(historyError === "history_limit" ? "historyTooMany" : "historyError")) + '</p>' : historyCards || '<p class="staff-note">' + esc(L("emptyHistory")) + '</p>') +
+      '</section></section>';
+    box.innerHTML = '<div class="staff-shell-head">' + head + '</div>' + nav + '<div class="staff-shell-content">' + queue + scheduled + historyScreen + '</div>';
+  }
+  async function load(quiet) {
+    if (!st.enabled) { state = "inert"; return paint(); }
+    if (signingOut) return;
+    // ChatGPT #67 review: every await is followed by a generation check, so a load still in flight when Sign out is
+    // pressed (a 20 s refresh or a manual one) can never repaint the queue afterwards.
+    const my = ++gen;
+    const stale = () => my !== gen || signingOut;
+    // quiet: a background refresh while History is open refreshes the queue (and its alarm) but not the history list.
+    const withHistory = activeView === "history" && !quiet;
+    if (withHistory) { historyLoading = true; historyError = ""; paint(); }
+    try { const s = auth && (await auth.session()); if (stale()) return; email = (s && s.user && s.user.email) || ""; if (!s) { state = "signed_out"; rows = []; return paint(); } } catch {}
+    try {
+      if (!branchOptions.length) { branchOptions = await st.branches(); if (stale()) return; if (!branchOptions.length) { state = "not_staff"; return paint(); } st.setBranch(branchOptions[0]); }
+      if (state !== "ready") { const ok = await st.isStaff(); if (stale()) return; if (!ok) { state = "not_staff"; return paint(); } }
+      try { await st.settleRemovals(); } catch {}
+      if (stale()) return;
+      try { await st.settleReady(); } catch {}
+      if (stale()) return;
+      const r = await st.list(); if (stale()) return;
+      try { pausedUntil = await st.pauseState(); pausedReason = pausedUntil ? st.lastReason || "" : ""; } catch { pausedUntil = null; }
+      if (stale()) return;
+      let summary = today, past = historyRows, historyFailed = false, historyFailureCode = "";
+      if (withHistory) {
+        const [summaryResult, historyResult] = await Promise.allSettled([st.todaySummary(), st.history()]);
+        if (stale()) return;
+        summary = summaryResult.status === "fulfilled" ? summaryResult.value : null;
+        past = historyResult.status === "fulfilled" ? historyResult.value : [];
+        historyFailed = historyResult.status !== "fulfilled"; historyFailureCode = historyResult.status === "rejected" && historyResult.reason && historyResult.reason.code === "history_limit_reached" ? "history_limit" : historyFailed ? "load_failed" : "";
+      }
+      if (stale()) return;
+      rows = r; if (rejectId && !rows.some((row) => row.id === rejectId && row.fulfilment_status === "placed")) { rejectId = null; rejectReason = ""; }
+      today = summary; historyRows = past; historyError = historyFailureCode; historyLoading = false; lastAt = new Date(); state = "ready";
+    } catch (e) {
+      if (stale()) return;
+      if (e.code === "signed_out") state = "signed_out"; else flash = e.code === "queue_limit_reached" ? L("queueTooMany") : L("e_network");
+    }
+    paint();
+  }
+
+  box.addEventListener("change", async (e) => {
+    if (e.target && e.target.id === "staffBranch" && branchOptions.includes(e.target.value)) {
+      try { st.setBranch(e.target.value); rows=[]; today=null; historyRows=[]; historyError=""; state="loading"; flash=""; paint(); await load(); } catch { flash=L("e_error"); paint(); }
+    }
+  });
+  async function loadHistory() {
+    if (!st.enabled || signingOut || state !== "ready") return;
+    const requestBranch = st.currentBranch();
+    if (historyPromise && historyBranch === requestBranch) return historyPromise;
+    const my = ++gen, stale = () => my !== gen || signingOut;
+    historyLoading = true; historyError = ""; paint();
+    const request = (async () => {
+      const [summaryResult, historyResult] = await Promise.allSettled([st.todaySummary(), st.history()]);
+      if (stale()) return;
+      today = summaryResult.status === "fulfilled" ? summaryResult.value : null;
+      historyRows = historyResult.status === "fulfilled" ? historyResult.value : [];
+      historyError = historyResult.status === "fulfilled" ? "" : historyResult.reason && historyResult.reason.code === "history_limit_reached" ? "history_limit" : "load_failed";
+      historyLoading = false; paint();
+    })();
+    historyPromise = request; historyBranch = requestBranch;
+    try { await request; } finally {
+      if (historyPromise === request) { historyPromise = null; historyBranch = null; }
+    }
+  }
+  box.addEventListener("click", async (e) => {
+    const nav = e.target.closest && e.target.closest("a[data-staff-view]");
+    if (nav) {
+      e.preventDefault();
+      activeView = nav.dataset.staffView;
+      if (location.hash !== nav.getAttribute("href")) history.pushState(null,"",nav.getAttribute("href"));
+      paint();
+      if (activeView === "history") await loadHistory();
+      return;
+    }
+    if (e.target.id === "staffPauseScrim") { pauseOpen = false; return paint(); }
+    const stage = e.target.closest && e.target.closest("button[data-stage]");
+    if (stage) { stageFilter = stage.dataset.stage; paint(); return; }
+    const b = e.target.closest && e.target.closest("button");
+    if (!b) return;
+    if (b.id === "staffCopySummary") {
+      const value = document.getElementById("staffSummaryText")?.value || "";
+      try { await navigator.clipboard.writeText(value); flash = L("copied"); }
+      catch { flash = L("copyFailed"); }
+      paint(); return;
+    }
+    if (b.id === "staffRefresh") { flash = ""; return load(); }
+    if (b.id === "staffSound") {
+      soundOn = !soundOn;
+      if (soundOn && !audioCtx) { try { const AC = root.AudioContext || root.webkitAudioContext; audioCtx = AC ? new AC() : null; } catch { audioCtx = null; } }
+      if (soundOn) { beep(false); keepAwake(); } else releaseAwake();
+      return paint();
+    }
+    if (b.classList.contains("staff-partial-link") && !busyId) { partialId = b.dataset.id; partialPick.clear(); rejectId = null; flash = ""; return paint(); }
+    if (b.classList.contains("staff-pick-item")) { const id = b.dataset.item; if (partialPick.has(id)) partialPick.delete(id); else partialPick.add(id); return paint(); }
+    if (b.classList.contains("staff-partial-back")) { partialId = null; partialPick.clear(); return paint(); }
+    if (b.classList.contains("staff-partial-send") && !busyId) {
+      busyId = b.dataset.id; flash = ""; paint();
+      try { await st.proposeRemoval(b.dataset.id, [...partialPick], prepFor[b.dataset.id] || 20); partialId = null; partialPick.clear(); }
+      catch (err) { flash = L("e_" + err.code) !== "e_" + err.code ? L("e_" + err.code) : L("e_error"); }
+      busyId = null; return load();
+    }
+    if (b.id === "staffPauseOpen") { pauseOpen = true; pauseReasonKey = ""; paint(); box.querySelector(".staff-sheet .staff-pause")?.focus(); return; }
+    if (b.id === "staffPauseCancel") { pauseOpen = false; paint(); box.querySelector("#staffPauseOpen")?.focus(); return; }
+    if (b.classList.contains("staff-reason")) { pauseReasonKey = pauseReasonKey === b.dataset.reason ? "" : b.dataset.reason; return paint(); }
+    if (b.classList.contains("staff-pause") && !busyId) {
+      const v = b.dataset.pause, minutes = v === "day" ? minutesToTorontoMidnight() : Number(v);
+      busyId = "pause"; flash = ""; paint();
+      const reason = minutes && pauseReasonKey ? L(pauseReasonKey) : null;
+      try { const res = await st.pause(minutes, reason); pausedUntil = res && res.orders_paused_until || null; pausedReason = pausedUntil ? (res.orders_paused_reason || "") : ""; pauseOpen = false; }
+      catch (err) { flash = L("e_" + err.code) !== "e_" + err.code ? L("e_" + err.code) : L("e_error"); }
+      busyId = null; return paint();
+    }
+    if (b.classList.contains("staff-reject") && !busyId) { rejectId = b.dataset.id; rejectReason = ""; flash = ""; paint(); box.querySelector(".staff-reject-form textarea").focus(); return; }
+    if (b.classList.contains("staff-reject-cancel") && !busyId) { rejectId = null; rejectReason = ""; flash = ""; return paint(); }
+    if (b.classList.contains("staff-act") && !busyId) {
+      busyId = b.dataset.id; flash = ""; paint();
+      try {
+        await st.act(b.dataset.id, b.dataset.action);
+        // The promise the guest sees. A server without 0027 has no ready_by: the accept already stands.
+        if (b.dataset.action === "accept") { try { await st.setReadyBy(b.dataset.id, prepFor[b.dataset.id] || 20); } catch {} }
+      }
+      catch (err) { flash = L("e_" + err.code) !== "e_" + err.code ? L("e_" + err.code) : L("e_error"); }
+      busyId = null; await load();
+    }
+  });
+  box.addEventListener("change", (e) => { if (e.target.classList && e.target.classList.contains("staff-prep-select")) prepFor[e.target.dataset.id] = Number(e.target.value); });
+  box.addEventListener("keydown", (e) => { if (e.key === "Escape" && pauseOpen) { pauseOpen = false; paint(); box.querySelector("#staffPauseOpen")?.focus(); } });
+  box.addEventListener("input", (e) => { if (e.target.name === "reason") rejectReason = e.target.value; });
+  box.addEventListener("submit", async (e) => {
+    if (!e.target.classList.contains("staff-reject-form")) return;
+    e.preventDefault();
+    if (busyId) return;
+    if (!rejectReason.trim()) { flash = L("e_reason_required"); paint(); box.querySelector(".staff-reject-form textarea").focus(); return; }
+    const id = e.target.dataset.id;
+    busyId = id; flash = ""; paint();
+    try { await st.act(id, "reject", rejectReason); rejectId = null; rejectReason = ""; }
+    catch (err) { flash = L("e_" + err.code) !== "e_" + err.code ? L("e_" + err.code) : L("e_error"); }
+    busyId = null; await load();
+  });
+  function routeFromHash() {
+    const view = location.hash.slice(1).split("/")[0];
+    if (["queue","history","scheduled"].includes(view)) activeView = view;
+    paint();
+    if (activeView === "history" && state === "ready") loadHistory();
+  }
+  root.addEventListener("hashchange", routeFromHash);
+  root.addEventListener("popstate", routeFromHash);
+  if (["queue","history","scheduled"].includes(location.hash.slice(1))) activeView = location.hash.slice(1);
+  new MutationObserver(paint).observe(document.documentElement, { attributes: true, attributeFilter: ["lang"] });
+  load();
+  // Audit 2026-12-01: a new order must reach the kitchen whichever screen is open (Queue, Scheduled or History) and
+  // while the tablet's screen is dimmed or the tab is behind another one. The refresh used to stop in both cases, so
+  // the alarm kept ringing for stale rows only and a new order stayed unseen until someone came back to the Queue.
+  const refreshDue = () => !busyId && !rejectId && state === "ready";
+  if (st.enabled) timer = setInterval(() => { if (refreshDue()) load(true); }, 20000);
+  // Back in front: refresh at once instead of waiting for the next 20 s tick, and keep the screen awake again.
+  if (st.enabled) document.addEventListener("visibilitychange", () => { if (!document.hidden) { if (refreshDue()) load(true); keepAwake(); } });
+  // Timers move every 30 s; the alarm checks every second (it decides itself how often to sound).
+  if (st.enabled) { setInterval(() => { if (!busyId && !rejectId && state === "ready" && activeView === "queue") paint(); }, 30000); setInterval(alarmTick, 1000); setInterval(agoTick, 1000); }
+  root.AZAL_STAFF_TEST = { alarmTick, get soundOn() { return soundOn; }, beepCount: () => beeps };
+})(typeof window !== "undefined" ? window : globalThis);
