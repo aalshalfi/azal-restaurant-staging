@@ -2,9 +2,9 @@
   "environment": "staging",
   "source_repository": "aalshalfi/azal-restaurant",
   "source_branch": "staging",
-  "source_sha": "9be989ef8b3d81edda77d3175c9d385ba39722dc",
-  "run_id": "47660391099",
+  "source_sha": "c72448fdec47895015583aecbd94e064ff823e02",
+  "run_id": "47730251543",
   "run_attempt": "1",
-  "run_url": "https://github.com/aalshalfi/azal-restaurant/actions/runs/47660391099",
-  "built_at_utc": "2026-12-06T14:21:56Z"
+  "run_url": "https://github.com/aalshalfi/azal-restaurant/actions/runs/47730251543",
+  "built_at_utc": "2026-12-07T01:37:48Z"
 }
