@@ -2686,3 +2686,81 @@ html:not(.is-kitchen-app) .staff-shell-nav .staff-rail-ico{display:none}
  .staff-alertbar>span,.staff-alertbar-text{flex:1 1 0;min-width:0}
  .staff-alertbar-btn{min-height:44px;padding:6px 12px;white-space:nowrap}
 }
+
+/* Kitchen work screen (owner's review 2026-12-12: a screen read from a step away, in a busy kitchen, by quick and
+   sometimes wet hands). What the cook needs first is the biggest: the dishes and quantities, the note, and the timer.
+   Colour always comes with words, so glare or colour-blindness never hides a state. #staffRoot outranks the older
+   layered rules above, in the browser and in the kitchen tablet app. */
+#staffRoot .staff-order{padding:12px 14px;margin:0 0 10px;border-left:0;border-right:0;border-inline-start:10px solid #CD8E2D;border-radius:12px;background:#fff;opacity:1}
+#staffRoot .staff-order.is-overdue,#staffRoot .staff-order:has(.staff-age.is-late){border-inline-start-color:#b3261e;background:#fff3f1}
+#staffRoot .staff-order:is(.is-accepted,.is-preparing):has(.staff-age.is-ok){border-inline-start-color:#1f6b3c}
+#staffRoot .staff-order:is(.is-accepted,.is-preparing):has(.staff-age.is-warn){border-inline-start-color:#a35a00;background:#fff8ec}
+#staffRoot .staff-order.is-ready{border-inline-start-color:#1f6b3c;background:#eef7f0}
+#staffRoot .staff-order.is-awaiting{border:3px dashed #a35a00;border-inline-start-width:10px;background:#fbf6ee}
+#staffRoot .staff-order.is-cancelled{border:3px solid #b3261e;border-inline-start-width:10px;background:repeating-linear-gradient(135deg,#fff 0 14px,#fbe3df 14px 28px)}
+#staffRoot .staff-order.is-cancelled .staff-status{order:-1;flex-basis:100%;margin:0 0 4px;padding:6px 10px;border-radius:8px;background:#b3261e;color:#fff;font-size:16px;font-weight:900;letter-spacing:.04em}
+#staffRoot .staff-order.is-cancelled .staff-dish{text-decoration:line-through;text-decoration-thickness:3px}
+#staffRoot .staff-order header{align-items:center;gap:6px 10px}
+#staffRoot .staff-order .staff-code{font-size:20px;font-weight:800;letter-spacing:.04em;color:#42220E}
+#staffRoot .staff-order .staff-who{font-size:12px}
+#staffRoot .staff-order .staff-status{margin-inline-start:0;padding:2px 8px;border-radius:6px;background:#efe4d5;color:#42220E;font-size:12px;font-weight:800;letter-spacing:.06em}
+#staffRoot .staff-order.is-ready .staff-status{background:#1f6b3c;color:#fff}
+/* The timer: a solid block with words, the second thing the eye meets after the dishes. */
+#staffRoot .staff-age{margin-inline-start:auto;padding:5px 12px;border-radius:8px;background:#42220E;color:#fff;font-size:17px;font-weight:800;line-height:1.2;font-variant-numeric:tabular-nums}
+#staffRoot .staff-age.is-ok{background:#1f6b3c;color:#fff}
+#staffRoot .staff-age.is-warn{background:#a35a00;color:#fff}
+#staffRoot .staff-age.is-late{background:#b3261e;color:#fff}
+#staffRoot .staff-age.is-ready{background:#fff;color:#1f6b3c;box-shadow:inset 0 0 0 2px #1f6b3c}
+#staffRoot .staff-age.is-awaiting{background:#fdf0d5;color:#6b3f00}
+/* The dishes: the largest text on the card. */
+#staffRoot .staff-order .staff-items{margin:8px 0;font-size:21px;line-height:1.35}
+#staffRoot .staff-order .staff-qty{font-size:1.3em;font-weight:900;color:#42220E}
+#staffRoot .staff-order .staff-dish{font-weight:700;color:#42220E}
+#staffRoot .staff-order .staff-options{font-size:15px;font-weight:600;color:#5a4636}
+/* The customer's note (allergies, "no spice") can't be missed. */
+#staffRoot .staff-note-guest{margin:6px 0;padding:8px 12px;border:2px solid #a35a00;border-radius:8px;background:#fff4c2;color:#42220E;font-size:18px;font-weight:700}
+#staffRoot .staff-note-guest::before{content:"⚠\00a0"}
+#staffRoot .staff-meta{font-size:13px}
+/* Buttons: big, and Reject held well away from Accept (Reject opens a reason sheet, so it is never one tap). */
+#staffRoot .staff-order footer{display:flex;flex-wrap:nowrap;align-items:stretch;gap:0;margin-top:8px}
+#staffRoot .staff-order footer .button{min-height:60px;border-radius:12px;font-size:19px;font-weight:800}
+#staffRoot .staff-order footer .staff-reject{flex:0 0 auto;min-width:0;padding:0 16px;margin-inline-end:32px;font-size:16px;font-weight:700}
+#staffRoot .staff-order footer .staff-act{flex:1;min-width:0}
+#staffRoot .staff-order footer .staff-act.is-next{background:#42220E;border-color:#42220E;color:#fff}
+#staffRoot .staff-order.is-ready footer .staff-act.is-next{background:#1f6b3c;border-color:#1f6b3c}
+/* Undo: the same spot as the button that was tapped, a different look, counting down. */
+#staffRoot .staff-undo{flex:1;width:100%;min-height:60px;border:3px solid #a35a00;border-radius:12px;background:#fff4c2;color:#42220E;font-size:18px;font-weight:800;cursor:pointer}
+#staffRoot .staff-order.is-pending{outline:3px solid #a35a00;outline-offset:-3px}
+/* A rush: with five or more orders in a column the times line goes (the timer says it), so more orders fit. */
+#staffRoot .staff-col:has(> .staff-order:nth-of-type(5)) .staff-meta{display:none}
+#staffRoot .staff-col:has(> .staff-order:nth-of-type(5)) .staff-items{margin:4px 0;font-size:19px}
+/* Kitchen tablet app rows: the dishes themselves, not "3 items", and the note on the row. */
+.is-kitchen-app #staffRoot .staff-row{align-items:center;gap:12px;padding:10px 12px;margin:0 0 8px}
+.is-kitchen-app #staffRoot .staff-row .staff-code{font-size:16px;color:#7a6455}
+.is-kitchen-app #staffRoot .staff-row-info{gap:4px;font-size:13px}
+.is-kitchen-app #staffRoot .staff-row-dishes{display:flex;flex-wrap:wrap;gap:0 14px;font-size:18px;font-weight:700;line-height:1.3;color:#42220E}
+.is-kitchen-app #staffRoot .staff-row-dish b{font-weight:900}
+.is-kitchen-app #staffRoot .staff-row-note{align-self:flex-start;padding:2px 8px;border-radius:6px;background:#fff4c2;box-shadow:inset 0 0 0 2px #a35a00;color:#42220E;font-size:15px;font-weight:700}
+.is-kitchen-app #staffRoot .staff-row-note::before{content:"⚠\00a0"}
+.is-kitchen-app #staffRoot .staff-row-when .staff-age{display:inline-block;padding:3px 10px;font-size:15px}
+.is-kitchen-app #staffRoot .staff-row .staff-act,.is-kitchen-app #staffRoot .staff-row .staff-undo{flex:none;width:auto;min-width:128px;min-height:58px;padding:0 16px;border-radius:12px;font-size:17px;font-weight:800}
+.is-kitchen-app #staffRoot .staff-row .staff-undo{max-width:180px;white-space:normal;line-height:1.15}
+.is-kitchen-app #staffRoot .staff-col[data-col="new"] .staff-code{font-size:22px;letter-spacing:1px}
+.is-kitchen-app #staffRoot .staff-col[data-col="new"] .staff-items{font-size:22px}
+.is-kitchen-app #staffRoot .staff-col[data-col="new"] footer .button{min-height:62px}
+.is-kitchen-app #staffRoot .staff-col[data-col="new"] footer .staff-act{flex:1.6;font-size:19px}
+@media(max-width:640px){ #staffRoot .staff-order .staff-items{font-size:19px} #staffRoot .staff-order footer .staff-reject{margin-inline-end:20px} }
+/* Rush: the header shrinks so the orders start higher (the banners keep every word, in less height). */
+html:not(.is-kitchen-app) #staffRoot .staff-title{font-size:clamp(24px,3.4vw,30px)}
+#staffRoot .staff-chips{margin:2px 0 4px}
+#staffRoot .staff-alarm,#staffRoot .staff-alertbar{margin:6px 0;padding:6px 8px 6px 12px;font-size:14px;line-height:1.35}
+#staffRoot .staff-alarm{padding:8px 12px}
+#staffRoot .staff-print-banner .staff-alertbar-text{flex-direction:row;flex-wrap:wrap;gap:0 8px}
+#staffRoot .staff-alertbar-btn{min-height:44px;padding:6px 14px}
+#staffRoot .staff-col[data-col="cooking"] .staff-order footer .button{min-height:54px}
+#staffRoot .staff-order.is-awaiting{border-inline-start-style:solid}
+#staffRoot .staff-age.is-awaiting{font-size:15px;white-space:normal;margin-inline-start:0}
+.is-kitchen-app #staffRoot .staff-row .staff-row-dish b{color:inherit}
+@media(max-width:640px){ #staffRoot .staff-chips{flex-wrap:nowrap;overflow-x:auto} #staffRoot .staff-chips>*{flex:none} }
+@media(min-width:1000px){ html:not(.is-kitchen-app) #staffRoot:has(.staff-shell-nav){row-gap:8px} html:not(.is-kitchen-app) #staffRoot .staff-shell-head>:is(.staff-chips,.staff-alarm,.staff-alertbar,.staff-print-banner){margin-block:0} html:not(.is-kitchen-app) #staffRoot .staff-shell-content{margin-top:6px} }
+@media(max-width:640px){ #staffRoot .staff-alertbar,#staffRoot .staff-alarm{font-size:13px} #staffRoot .staff-print-banner .staff-alertbar-text>span{display:none} }
