@@ -539,6 +539,8 @@
     const byPlaced = (a, b) => (Date.parse(a.placed_at) || 0) - (Date.parse(b.placed_at) || 0) || String(a.id).localeCompare(String(b.id));
     const byAccepted = (a, b) => (acceptedAt(a) || Date.parse(a.placed_at) || 0) - (acceptedAt(b) || Date.parse(b.placed_at) || 0) || String(a.id).localeCompare(String(b.id));
     // Kitchen app: most urgent first (soonest promised time; orders waiting for the guest go last).
+    const readyAt = (r) => { const ev = (Array.isArray(r.order_events) ? r.order_events : []).filter(e => e.to_status === "ready").map(e => Date.parse(e.created_at)).filter(Number.isFinite); return ev.length ? Math.min(...ev) : (Date.parse(r.ready_by) || Date.parse(r.updated_at) || 0); };
+    const byReadyAt = (a, b) => readyAt(a) - readyAt(b) || byAccepted(a, b);
     const byUrgency = (a, b) => ((a.fulfilment_status === "ready") - (b.fulfilment_status === "ready")) || (Date.parse(a.ready_by) || Infinity) - (Date.parse(b.ready_by) || Infinity) || byAccepted(a, b);
     const cancelledCard = (r) => {
       const nm = (i) => lang() === "fr" ? i.item_name_fr_snapshot || i.item_name_en_snapshot : i.item_name_en_snapshot;
@@ -549,12 +551,15 @@
     const nextLine = (r) => '<p class="staff-next">' + esc(L("nextUp", { code: code(r), items: nItems(r), ago: L("ago", { n: mins(ageMs(r)) }) })) + '</p>';
     const COLS = [
       ["new", inApp ? "newOrder" : "needAcc", "agedPlaced", queueRows.filter(r => r.fulfilment_status === "placed" && !awaiting(r)).sort(byPlaced), cancelledRows.filter(r => !r.ready_by)],
-      ["cooking", inApp ? "inKitchen" : "inProd", "agedAccepted", queueRows.filter(r => ["accepted","preparing","ready"].includes(r.fulfilment_status)).sort(inApp ? byUrgency : byAccepted), cancelledRows.filter(r => r.ready_by)],
-      ["waiting", "waitCust", "", queueRows.filter(awaiting).sort(byPlaced), []]];
+      ["cooking", inApp ? "inKitchen" : "inProd", "agedAccepted", queueRows.filter(r => (inApp ? ["accepted","preparing","ready"] : ["accepted","preparing"]).includes(r.fulfilment_status)).sort(inApp ? byUrgency : byAccepted), cancelledRows.filter(r => r.ready_by)],
+      // Owner's review 2026-12-12: on the board a Ready order waits for the customer, so it moves out of In production
+      // (where it pushed the dishes still cooking down the screen) into Waiting for customer, longest wait first, above
+      // the orders parked on a customer's answer. The kitchen app keeps its one list with Ready orders last.
+      ["waiting", "waitCust", "", (inApp ? [] : queueRows.filter(r => r.fulfilment_status === "ready").sort(byReadyAt)).concat(queueRows.filter(awaiting).sort(byPlaced)), []]];
     const times = scheduledRows.slice(0, 3).map(r => tf(new Date(r.scheduled_for))).join(", ") + (scheduledRows.length > 3 ? "…" : "");
     const upcoming = scheduledRows.length ? '<div class="staff-upcoming"><span>' + esc(L("upcoming", { n: scheduledRows.length, times })) + '</span><a href="#scheduled" data-staff-view="scheduled">' + esc(L("show")) + '</a></div>' : "";
     const board = '<div class="staff-board">' + COLS.map(([k, label, aged, list, gone]) => '<section class="staff-col" data-col="' + k + '"><h2>' + esc(L(label)) + '<span class="staff-col-count">' + list.length + '</span>' + (aged ? '<em>' + esc(L(aged)) + '</em>' : "") + '</h2>' +
-      (k === "new" && inApp ? list.slice(0, 1).map(ticket).join("") + list.slice(1).map(nextLine).join("") : list.map(ticket).join("")) + gone.map(cancelledCard).join("") + (k === "cooking" && inApp && list.length ? '<p class="staff-row-hint">' + esc(L("tapRow")) + '</p>' : "") + (k === "waiting" ? (list.length ? '<p class="staff-parked-note">' + esc(L("parkedNote")) + '</p>' : "") + upcoming : "") + '</section>').join("") + '</div>';
+      (k === "new" && inApp ? list.slice(0, 1).map(ticket).join("") + list.slice(1).map(nextLine).join("") : list.map(ticket).join("")) + gone.map(cancelledCard).join("") + (k === "cooking" && inApp && list.length ? '<p class="staff-row-hint">' + esc(L("tapRow")) + '</p>' : "") + (k === "waiting" ? (list.some(awaiting) ? '<p class="staff-parked-note">' + esc(L("parkedNote")) + '</p>' : "") + upcoming : "") + '</section>').join("") + '</div>';
     const hasBoard = queueRows.length || cancelledRows.length || scheduledRows.length;
     const empty = '<div class="staff-empty"><svg viewBox="0 0 48 48" width="44" height="44" aria-hidden="true"><circle cx="24" cy="24" r="15" fill="none" stroke="currentColor" stroke-width="2.5"/><path d="M6 10v10a3 3 0 0 0 3 3v15M9 10v8M12 10v10a3 3 0 0 1-3 3M42 10c-3 2-4 6-4 11h4v17" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"/></svg><strong>' + esc(L("caughtUp")) + '</strong><span>' + esc(L("caughtUpNote")) + '</span></div>';
     const queue = '<section class="staff-shell-screen" id="staffScreen-queue"' + (activeView === "queue" ? "" : " hidden") + '>' + (hasBoard ? board : stale ? '<div class="staff-empty is-stale"><strong>' + esc(L("stale")) + '</strong><span>' + esc(L("staleEmpty")) + '</span></div>' : empty) + '</section>';
